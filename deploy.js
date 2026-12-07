@@ -52,24 +52,32 @@ async function deploy() {
 	const currentBranch = await getCurrentBranch();
 	if (currentBranch && currentBranch !== 'main') {
 		console.log( styleText('yellowBright', `⚠ Warning: You are not deploying from the main branch. This branch is ${styleText('bold', currentBranch)}` ) );
-
-		const continueDeploy = await confirm({
-			message: 'Do you wish to continue deploying from this branch?',
-			default: false,
-			theme: promptTheme
-		});
-
-		if (!continueDeploy) {
-			console.log(styleText('greenBright', '\nOperation cancelled.'));
-			process.exit(0);
-		}
+		await continueOrExit('Do you wish to continue deploying from this branch?');
 	}
 
-	const stores = getStores();
+	if (currentBranch) {
+		await confirmBranchMatchesRemote(currentBranch);
+	}
+
+	let stores = getStores();
 	if (stores.size === 0) {
 		console.error(styleText('yellowBright', '⚠ Error: No stores found in shopify.theme.toml. Please ensure the file is correctly configured.'));
 		return;
 	}
+
+	if ([...stores.values()].some(({ dev }) => dev)) {
+		const includeDev = await confirm({ message: 'Include dev stores?', default: false, theme: promptTheme });
+
+		if (!includeDev) {
+			stores = new Map([...stores].filter(([, { dev }]) => !dev));
+		}
+
+		if (stores.size === 0) {
+			console.error(styleText('yellowBright', '⚠ Error: Every store in shopify.theme.toml is a dev store. Process aborted.'));
+			return;
+		}
+	}
+
 	const themesGrouped = await getGroupedThemeOptions(stores);
 
 	const themeOptions = themesGrouped.flatMap(group => [group.separator, ...group.themes]);
@@ -146,7 +154,8 @@ async function getGroupedThemeOptions(stores, spinnerText = 'Fetching from shopi
 	let storesFetched = 0;
 
 	try {
-		for (const [store, environment] of stores) {
+		// One store at a time is intentional. The stores share one Shopify CLI login and fetching in parallel forces a fresh login for every store
+		for (const [store, { environment }] of stores) {
 			const themes = await getThemeOptions(environment, store);
 			if (themes.length > 0) {
 				themesGrouped.push({
@@ -183,10 +192,19 @@ async function getThemeOptions(environment, store) {
 	}
 }
 
+// An environment with `dev = true` in shopify.theme.toml marks its store as a dev store
 function getStores() {
 	const tomlSource = fs.readFileSync('shopify.theme.toml', 'utf8');
 	const config = parseToml(tomlSource);
-	return new Map(Object.keys(config.environments).map(environmentName => [config.environments[environmentName]?.store?.trim(), environmentName]));
+	const stores = new Map();
+
+	// Several environments can point at one store, so a store is dev if any of them is
+	for (const [environmentName, environment] of Object.entries(config.environments ?? {})) {
+		const store = environment?.store?.trim();
+		stores.set(store, { environment: environmentName, dev: stores.get(store)?.dev || environment?.dev === true });
+	}
+
+	return stores;
 }
 
 async function getCurrentBranch() {
@@ -196,6 +214,57 @@ async function getCurrentBranch() {
 	} catch (error) {
 		console.error( styleText('yellowBright', 'Error: Cannot fetch current branch name. Ensure you are deploying from the main branch only'), error?.message || error );
 		return null;
+	}
+}
+
+async function confirmBranchMatchesRemote(branch) {
+	let upstream;
+	try {
+		const { stdout } = await execAsync('git rev-parse --abbrev-ref --symbolic-full-name "@{upstream}"');
+		upstream = stdout.trim();
+	} catch {
+		console.log(styleText('yellowBright', `⚠ Warning: ${styleText('bold', branch)} has no remote tracking branch, so it can't be checked against the remote.`));
+		await continueOrExit('Do you wish to continue deploying?');
+		return;
+	}
+
+	const spinner = yoctoSpinner({ text: `Fetching ${upstream}...`, color: 'green' }).start();
+	try {
+		await execAsync('git fetch --quiet', { timeout: 15000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0' } });
+		spinner.stop();
+	} catch {
+		spinner.stop();
+		console.log(styleText('yellowBright', `⚠ Warning: Cannot fetch from the remote. Comparing against the last fetched copy of ${styleText('bold', upstream)}.`));
+	}
+
+	let ahead, behind;
+	try {
+		const { stdout } = await execAsync('git rev-list --left-right --count "HEAD...@{upstream}"');
+		[ahead, behind] = stdout.trim().split(/\s+/).map(Number);
+	} catch (error) {
+		console.log(styleText('yellowBright', `⚠ Warning: Cannot compare ${styleText('bold', branch)} with ${styleText('bold', upstream)}.`), error?.message || error);
+		await continueOrExit('Do you wish to continue deploying?');
+		return;
+	}
+
+	if (!ahead && !behind) return;
+
+	const formatCommitCount = (count) => `${count} commit${count === 1 ? '' : 's'}`;
+	if (ahead) {
+		console.log(styleText('yellowBright', `⚠ Warning: Your local ${styleText('bold', branch)} branch is ${formatCommitCount(ahead)} ahead of ${styleText('bold', upstream)} (not pushed).`));
+	}
+	if (behind) {
+		console.log(styleText('yellowBright', `⚠ Warning: Your local ${styleText('bold', branch)} branch is ${formatCommitCount(behind)} behind ${styleText('bold', upstream)} (not pulled).`));
+	}
+	await continueOrExit('Do you wish to continue deploying?');
+}
+
+async function continueOrExit(message) {
+	const confirmed = await confirm({ message, default: false, theme: promptTheme });
+
+	if (!confirmed) {
+		console.log(styleText('greenBright', '\nOperation cancelled.'));
+		process.exit(0);
 	}
 }
 
